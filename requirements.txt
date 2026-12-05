@@ -1,0 +1,11 @@
+telethon>=1.36,<2
+todus-sdk
+requests
+# [default] incluye yt-dlp-ejs, que YouTube necesita para resolver sus desafíos de JavaScript
+yt-dlp[default]
+# Opcionales (recomendados):
+cryptg
+imageio-ffmpeg
+# Opcional, solo si /status dice "js: None" y quieres YouTube sin Node en el servidor.
+# Ocupa ~190 MB en disco (verificado: yt-dlp lo reconoce). El bot lo detecta solo:
+# nodejs-wheel-binaries
