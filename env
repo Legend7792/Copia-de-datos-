@@ -1,0 +1,54 @@
+TELEGRAM_API_ID=31366084
+TELEGRAM_API_HASH=d141ca5585d4562398a679e6e497f5cc
+TELEGRAM_TOKEN=5482626541:AAE14DjymtHhdfNleNOkzQUuLfXE5d2D2rw
+
+ALLOWED_USER_IDS=1582310010
+ADMIN_IDS=1582310010
+
+TODUS_PHONE=5351781606
+TODUS_AUTH_TOKEN=nYkGXTf2WcF5vpRqrI-o-2_JtA1wcGpJMAi75O9MeDOHNef.
+
+53517816062 7b5f149dd3290b092d41c3dce0cf3be3
+
+
+# ===== Opcionales =====
+# 0 = sin límite propio del bot
+MAX_FILE_MB=0
+# Espacio en disco que el bot nunca toca (MB)
+MIN_FREE_MB=200
+# Segundos entre actualizaciones del mensaje de progreso
+PROGRESS_INTERVAL=3
+# auto = archivos pequeños con la ruta oficial de la librería, grandes leyendo desde disco
+UPLOAD_MODE=auto
+STREAM_THRESHOLD_MB=64
+MEMORY_UPLOAD_MAX_MB=150
+UPLOAD_TIMEOUT=900
+# Borrado automático en toDus (solo si la librería lo permite)
+STICKER_AUTO_DELETE=true
+STICKER_DELETE_HOURS=48
+# EXPERIMENTAL: número de toDus al que el bot envía el archivo como mensaje y luego lo borra
+# (tras STICKER_DELETE_HOURS horas). No se sabe si borrar el mensaje libera el archivo en el servidor.
+TODUS_CHAT_PHONE=5351010895
+# Cola
+MAX_PENDING_PER_USER=100
+MAX_QUEUE=300
+# Calidad de video por defecto: 360, 480, 720, 1080 o best
+DEFAULT_QUALITY=720
+# Archivo cookies.txt (formato Netscape) para YouTube si bloquea la IP del servidor
+YTDLP_COOKIES=cookies.txt
+# Solo para pruebas: permite enlaces a direcciones privadas/locales
+ALLOW_PRIVATE_URLS=false
+# Limitador de CPU: % de un núcleo que el bot intenta no superar de media (0 = desactivado).
+# Los hostings gratuitos suelen parar los servidores con CPU alta sostenida.
+CPU_MAX_PERCENT=12
+CPU_WINDOW_SEC=180
+# Tamaño de bloque (KB) al descargar de Telegram: 64, 128, 256 o 512 (0 = no tocar)
+TG_PART_KB=512
+# Subida a toDus: reintentos automáticos si falla y espera entre ellos (segundos, se multiplica en cada intento)
+UPLOAD_RETRIES=2
+UPLOAD_RETRY_WAIT=5
+# Si la subida falla (o el bot se cae subiendo), el archivo descargado se conserva este tiempo (horas)
+# para reintentar con /retry sin volver a descargar. 0 = no conservar. Se borra al subir bien, al cancelar o al caducar.
+RETAIN_HOURS=0
+# Tope de disco (MB) para los archivos conservados; si falta sitio se borran primero los más antiguos
+RETAIN_MAX_MB=500
