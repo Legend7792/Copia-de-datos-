@@ -79,8 +79,32 @@ UPLOAD_MODE = os.environ.get("UPLOAD_MODE", "auto").strip().lower()  # auto|stre
 STREAM_THRESHOLD_MB = _int("STREAM_THRESHOLD_MB", 64)
 MEMORY_UPLOAD_MAX_MB = _int("MEMORY_UPLOAD_MAX_MB", 150)
 UPLOAD_TIMEOUT = _int("UPLOAD_TIMEOUT", 900)
+TG_PARALLEL = max(1, min(24, _int("TG_PARALLEL", 1)))  # peticiones a la vez al descargar de Telegram (1 = como siempre)
 UPLOAD_RETRIES = _int("UPLOAD_RETRIES", 2)          # reintentos automáticos si falla la subida
 UPLOAD_RETRY_WAIT = _float("UPLOAD_RETRY_WAIT", 5.0)  # segundos de espera (se multiplica en cada reintento)
+# Vigilante de subida: si toDus baja de esta velocidad durante UPLOAD_STALL_SEC segundos, se corta
+# la subida y se reintenta con una conexion nueva (empieza de cero: toDus no admite reanudar).
+UPLOAD_MIN_KBPS = _int("UPLOAD_MIN_KBPS", 150)      # KB/s minimos; 0 = apagado
+UPLOAD_STALL_SEC = _int("UPLOAD_STALL_SEC", 45)     # segundos seguidos por debajo del minimo
+# Descargar y subir A LA VEZ (el total pasa a ser la fase mas lenta, no la suma). Vale para Telegram y enlaces directos.
+OVERLAP = _bool("OVERLAP", True)
+OVERLAP_MIN_MB = _int("OVERLAP_MIN_MB", 16)         # tamano minimo para hacerlo
+OVERLAP_START_MB = _int("OVERLAP_START_MB", 8)      # MB descargados antes de empezar a subir
+# Reintento automatico de las subidas fallidas o aplazadas (sin volver a descargar).
+AUTO_RETRY_MIN = _int("AUTO_RETRY_MIN", 20)         # minutos entre intentos; 0 = apagado
+AUTO_RETRY_MAX = _int("AUTO_RETRY_MAX", 6)          # intentos automaticos por archivo
+FLOOD_WAIT_MAX = _int("FLOOD_WAIT_MAX", 120)       # segundos de FloodWait de Telegram que se esperan solo
+# Pausa automatica de la cola si la CPU media o el disco se acercan al limite del hosting.
+CPU_PAUSE_PERCENT = _int("CPU_PAUSE_PERCENT", 0)   # % de un nucleo; 0 = apagado (pon 14 en Wispbyte)
+DISK_PAUSE_MB = _int("DISK_PAUSE_MB", 0)           # pausar si el disco libre baja de esto; 0 = apagado
+# Sonda de subida a toDus: pausa la cola si la ruta va mal. Cada sonda deja un archivo de prueba.
+TODUS_PROBE_MIN = _int("TODUS_PROBE_MIN", 0)       # minutos entre sondas; 0 = apagado
+TODUS_PROBE_MIN_KBPS = _int("TODUS_PROBE_MIN_KBPS", 300)
+RESTART_NOTICE = _bool("RESTART_NOTICE", True)     # avisar al admin si el apagado anterior no fue limpio
+YTDLP_AUTO_UPDATE = _bool("YTDLP_AUTO_UPDATE", False)  # actualizar yt-dlp al arrancar (gasta red/disco)
+REGISTER_ADMIN_COMMANDS = _bool("REGISTER_ADMIN_COMMANDS", True)  # registrar publicos + admin en Telegram
+DOWNLOAD_RETRIES = _int("DOWNLOAD_RETRIES", 2)     # reanudar con Range si un enlace directo se corta
+RESULT_THUMB = _bool("RESULT_THUMB", True)         # miniatura del video en la tarjeta de resultado
 # Si la subida falla (o el bot se cae subiendo), el archivo ya descargado se conserva este tiempo para
 # reintentar sin descargarlo otra vez. 0 = no conservar. Se borra solo al subir bien, al cancelar o al caducar.
 RETAIN_HOURS = _float("RETAIN_HOURS", 12.0)

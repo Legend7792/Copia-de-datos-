@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 import config
@@ -20,7 +21,7 @@ class Store:
         self.path = Path(path)
         self._lock = threading.RLock()
         self.data = {"users": [], "settings": {}, "history": [], "stats": dict(_DEFAULT_STATS), "pending": [],
-                     "retained": []}
+                     "retained": [], "user_stats": {}, "queue": [], "meta": {}, "batches": {}}
         self._load()
 
     # --- disco ----------------------------------------------------------------
@@ -56,6 +57,18 @@ class Store:
     def pending(self) -> list:
         with self._lock:
             return [dict(x) for x in self.data["pending"]]
+
+    # --- cola en espera (sobrevive a reinicios) ---------------------------------
+    def queue(self) -> list:
+        with self._lock:
+            return [dict(x) for x in self.data["queue"]]
+
+    def set_queue(self, recs: list) -> None:
+        with self._lock:
+            if recs == self.data["queue"]:
+                return
+            self.data["queue"] = [dict(x) for x in recs]
+            self._save()
 
     def add_pending(self, rec: dict) -> None:
         with self._lock:
@@ -96,6 +109,39 @@ class Store:
         with self._lock:
             self.data["retained"] = [x for x in self.data["retained"] if x.get("id") != rid]
             self._save()
+
+    # --- meta (arranque/apagado) ------------------------------------------------
+    def meta(self, key: str, default=None):
+        with self._lock:
+            return self.data["meta"].get(key, default)
+
+    def set_meta(self, key: str, value) -> None:
+        with self._lock:
+            self.data["meta"][key] = value
+            self._save()
+
+    # --- lotes (series): el .txt se arma con el historial y sobrevive a reinicios --
+    def batch_meta(self, bid: str):
+        with self._lock:
+            m = self.data["batches"].get(bid)
+            return dict(m) if m else None
+
+    def batches(self) -> dict:
+        with self._lock:
+            return {k: dict(v) for k, v in self.data["batches"].items()}
+
+    def set_batch(self, bid: str, **kw) -> None:
+        with self._lock:
+            self.data["batches"].setdefault(bid, {}).update(kw)
+            if len(self.data["batches"]) > 200:
+                viejos = sorted(self.data["batches"], key=lambda k: self.data["batches"][k].get("at", 0))
+                for k in viejos[:-200]:
+                    self.data["batches"].pop(k, None)
+            self._save()
+
+    def history_by_batch(self, bid: str) -> list:
+        with self._lock:
+            return [dict(h) for h in self.data["history"] if h.get("batch") == bid]
 
     # --- usuarios ---------------------------------------------------------------
     def extra_users(self) -> list:
@@ -156,6 +202,20 @@ class Store:
                     h.update(kw)
             self._save()
 
+    def find_dup(self, uid: int, keys, max_age: float = 7 * 86400):
+        """Última subida correcta del usuario que comparte alguna clave (no borrada por él, de los últimos días)."""
+        keys = set(keys)
+        now = time.time()
+        with self._lock:
+            for h in reversed(self.data["history"]):
+                if h.get("user") != uid or h.get("deleted"):
+                    continue
+                if now - float(h.get("ts") or 0) > max_age:
+                    continue
+                if keys & set(h.get("keys") or []):
+                    return dict(h)
+        return None
+
     def mark_chat_deleted(self, chat_msg: str) -> None:
         with self._lock:
             for h in self.data["history"]:
@@ -178,3 +238,24 @@ class Store:
     def stats(self) -> dict:
         with self._lock:
             return dict(self.data["stats"])
+
+    def bump_user(self, uid: int, **kw) -> None:
+        with self._lock:
+            u = self.data["user_stats"].setdefault(str(uid), {"since": time.time()})
+            for k, v in kw.items():
+                u[k] = u.get(k, 0) + v
+            self._save()
+
+    def user_stats(self, uid: int) -> dict:
+        with self._lock:
+            return dict(self.data["user_stats"].get(str(uid), {}))
+
+    def week_stats(self, uid: int, days: float = 7) -> tuple:
+        """(subidas, bytes) del usuario en los últimos días, según el historial."""
+        now, n, total = time.time(), 0, 0
+        with self._lock:
+            for h in self.data["history"]:
+                if h.get("user") == uid and now - float(h.get("ts") or 0) <= days * 86400:
+                    n += 1
+                    total += int(h.get("size") or 0)
+        return n, total

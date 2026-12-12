@@ -142,6 +142,12 @@ class Job:
     retained: bool = False          # el trabajo falló pero su archivo se conservó para reintentar
     announced: bool = False         # se envió un mensaje nuevo con el resultado (el de progreso queda resumido)
     quiet: bool = False             # forma parte de un lote: en cola no genera mensajes propios (los resume el panel)
+    batch_ref: object = None        # lote al que pertenece (bot.Batch)
+    batch_seq: int = 0              # posición dentro del lote (1, 2, 3…): da el orden en el nombre del sticker
+    batch_id: str = ""              # id del lote (persistente: sobrevive a reinicios)
+    dup_keys: list = field(default_factory=list)  # claves para detectar archivos/enlaces repetidos
+    skip_dup: bool = False          # el usuario eligió subirlo aunque estuviera repetido
+    defer: bool = False             # el usuario aplazó la subida (toDus iba muy lento): el archivo se conserva
 
     @property
     def label(self) -> str:

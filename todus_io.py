@@ -5,6 +5,7 @@ import inspect
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 
 import requests
@@ -42,6 +43,42 @@ class UploadCancelled(Exception):
     pass
 
 
+class UploadStalled(Exception):
+    # La subida se quedo por debajo del minimo: se corta para reintentar con una conexion nueva.
+    pass
+
+
+class StallWatch:
+    # Vigila la velocidad media por ventanas. Si baja del minimo durante stall_sec, corta.
+    def __init__(self, min_bps: int = 0, stall_sec: int = 45, clock=time.monotonic):
+        self.min_bps = max(0, int(min_bps))
+        self.stall_sec = max(5, int(stall_sec))
+        self._clock = clock
+        self._t0 = clock()
+        self._bytes = 0
+        self.speed = 0.0
+        self.tripped = False
+
+    def feed(self, nbytes: int, finished: bool = False) -> None:
+        if not self.min_bps or finished:
+            return
+        self._bytes += nbytes
+        now = self._clock()
+        span = now - self._t0
+        if span < self.stall_sec:
+            return
+        self.speed = self._bytes / span
+        if self.speed < self.min_bps:
+            self.tripped = True
+            raise UploadStalled(f"{self.speed / 1024:.0f} KB/s durante {span:.0f} s")
+        self._t0, self._bytes = now, 0
+
+    def skip(self, seconds: float) -> None:
+        # Tiempo esperando a que la descarga escriba: no es lentitud de toDus, no cuenta.
+        if seconds > 0:
+            self._t0 += seconds
+
+
 class TodusError(UserError):
     retryable = True  # False: error de configuración/tamaño; reintentar no sirve
 
@@ -50,19 +87,102 @@ class TodusError(UserError):
         self.retryable = retryable
 
 
+class PipeError(Exception):
+    # La descarga fallo o no avanza: la subida que iba a la vez se aborta.
+    pass
+
+
+class GrowingFile:
+    # Archivo que otro hilo esta escribiendo. El que sube espera a que los bytes esten en disco.
+    # mark(offset, nbytes) acepta bloques fuera de orden (descarga en paralelo) y lleva la cuenta
+    # del prefijo contiguo: solo se puede leer hasta ahi.
+    def __init__(self, path, size, idle_timeout=300):
+        self.path = str(path)
+        self.size = int(size)
+        self.idle_timeout = float(idle_timeout)
+        self._cv = threading.Condition()
+        self._written = 0
+        self._pending = {}
+        self._finished = False
+        self._error = None
+        self._moved = time.monotonic()
+
+    @property
+    def written(self) -> int:
+        with self._cv:
+            return self._written
+
+    @property
+    def failed(self):
+        with self._cv:
+            return self._error
+
+    def mark(self, offset: int, nbytes: int) -> None:
+        offset, nbytes = int(offset), int(nbytes)
+        if nbytes <= 0:
+            return
+        with self._cv:
+            if offset <= self._written:
+                if offset + nbytes > self._written:
+                    self._written = offset + nbytes
+                    self._moved = time.monotonic()
+                while True:
+                    nxt = self._pending.pop(self._written, None)
+                    if nxt is None:
+                        break
+                    self._written += nxt
+                    self._moved = time.monotonic()
+            else:
+                self._pending[offset] = nbytes
+            self._cv.notify_all()
+
+    def finish(self) -> None:
+        with self._cv:
+            self._finished = True
+            self._cv.notify_all()
+
+    def fail(self, exc) -> None:
+        with self._cv:
+            self._error = exc if exc is not None else PipeError("descarga interrumpida")
+            self._cv.notify_all()
+
+    def reset(self) -> None:
+        with self._cv:
+            self._written = 0
+            self._pending.clear()
+            self._moved = time.monotonic()
+            self._cv.notify_all()
+
+    def wait(self, need: int, cancel=None) -> None:
+        # Bloquea hasta que haya `need` bytes contiguos en disco (o falle la descarga).
+        need = min(int(need), self.size)
+        with self._cv:
+            while self._written < need:
+                if self._error is not None:
+                    raise PipeError(str(self._error))
+                if cancel is not None and cancel.is_set():
+                    raise UploadCancelled()
+                if time.monotonic() - self._moved > self.idle_timeout:
+                    raise PipeError(f"la descarga no avanza desde hace {self.idle_timeout:.0f} s")
+                self._cv.wait(0.5)
+
+
 class ProgressFile:
     """
     Objeto tipo archivo para `requests`: se lee del disco por trozos (poca RAM),
     informa del progreso y permite cancelar a mitad de la subida.
     """
 
-    def __init__(self, path, progress_cb=None, cancel=None, chunk=1024 * 1024):
+    def __init__(self, path, progress_cb=None, cancel=None, chunk=1024 * 1024,
+                 min_bps=0, stall_sec=45, size=None, wait=None):
         self._f = open(path, "rb")
-        self._size = os.path.getsize(path)
+        self._size = int(size) if size else os.path.getsize(path)
+        self._wait = wait
         self._sent = 0
         self._cb = progress_cb
         self._cancel = cancel
         self._chunk = chunk
+        self.watch = StallWatch(min_bps, stall_sec)
 
     def __len__(self):
         return self._size
@@ -72,10 +192,15 @@ class ProgressFile:
             raise UploadCancelled()
         if size is None or size < 0:
             size = self._chunk
+        if self._wait is not None:
+            t0 = time.monotonic()
+            self._wait(self._sent + size)      # espera a que la descarga escriba esos bytes
+            self.watch.skip(time.monotonic() - t0)
         data = self._f.read(size)
         self._sent += len(data)
         if self._cb:
             self._cb(self._sent, self._size)
+        self.watch.feed(len(data), finished=self._sent >= self._size)
         cpu_guard.throttle()
         return data
 
@@ -114,13 +239,18 @@ def _normalize_result(resp) -> tuple:
 
 class TodusService:
     def __init__(self, phone, token, upload_mode="auto", stream_threshold_mb=64,
-                 memory_max_mb=150, upload_timeout=900):
+                 memory_max_mb=150, upload_timeout=900, min_kbps=0, stall_sec=45):
         self.phone = phone
         self.token = token
         self.upload_mode = upload_mode
         self.stream_threshold = stream_threshold_mb * MB
         self.memory_max = memory_max_mb * MB
         self.upload_timeout = upload_timeout
+        self.min_bps = max(0, int(min_kbps)) * 1024
+        self.stall_sec = max(5, int(stall_sec))
+        if self.min_bps:
+            log.info("Vigilante de subida activo: si baja de %d KB/s durante %d s, se corta y se reintenta",
+                     self.min_bps // 1024, self.stall_sec)
         self.client = None
         self.logged = False
         self.lock = threading.RLock()  # el cliente no se documenta como thread-safe
@@ -225,9 +355,14 @@ class TodusService:
             log.info("Subiendo %s (%.1f MB) en modo %s", name, size / MB, mode)
             if progress_cb:
                 progress_cb(0, size)
-            if mode == "stream":
-                return self._upload_stream(path, name, size, progress_cb, cancel)
-            return self._upload_memory(path, name, size, progress_cb, cancel)
+            try:
+                if mode == "stream":
+                    return self._upload_stream(path, name, size, progress_cb, cancel)
+                return self._upload_memory(path, name, size, progress_cb, cancel)
+            except UploadStalled as e:
+                raise TodusError(
+                    f"toDus se quedó a {e}. Corto la subida y la repito con una conexión nueva "
+                    f"(empieza de cero: toDus no admite reanudar).", retryable=True) from e
 
         return self._with_relogin(attempt)
 
@@ -260,20 +395,32 @@ class TodusService:
             if key in params and key != first:
                 kwargs[key] = name
                 break
+        watch = StallWatch(self.min_bps, self.stall_sec)
         if "progress_callback" in params and progress_cb:
+            last = [0]
+
             def _lib_progress(sent, total=size):
                 progress_cb(sent, total or size)
+                watch.feed(max(0, sent - last[0]), finished=sent >= (total or size))
+                last[0] = sent
                 cpu_guard.throttle()
 
             kwargs["progress_callback"] = _lib_progress
         if "timeout" in params and first != "timeout":
             kwargs["timeout"] = self.upload_timeout
-        if first in _PATH_PARAMS:
-            resp = fn(path, **kwargs)
-        else:
-            data = Path(path).read_bytes()
-            args = [data] + ([FileType.FILE] if FileType is not None else [])
-            resp = fn(*args, **kwargs)
+        try:
+            if first in _PATH_PARAMS:
+                resp = fn(path, **kwargs)
+            else:
+                data = Path(path).read_bytes()
+                args = [data] + ([FileType.FILE] if FileType is not None else [])
+                resp = fn(*args, **kwargs)
+        except UploadStalled:
+            raise
+        except Exception as e:
+            if watch.tripped:
+                raise UploadStalled(f"{watch.speed / 1024:.0f} KB/s durante {self.stall_sec} s") from e
+            raise
         if cancel is not None and cancel.is_set():
             raise UploadCancelled()
         if progress_cb:
@@ -301,13 +448,49 @@ class TodusService:
             "Content-Length": str(size),
         }
         sess = getattr(self.client, "session", None) or requests
-        pf = ProgressFile(path, progress_cb, cancel)
+        pf = ProgressFile(path, progress_cb, cancel, min_bps=self.min_bps, stall_sec=self.stall_sec)
         try:
             r = sess.put(up_url, data=pf, headers=headers, timeout=(30, self.upload_timeout))
+        except UploadStalled:
+            raise
+        except Exception as e:      # requests puede envolver el corte en ConnectionError/ChunkedEncodingError
+            if pf.watch.tripped:
+                raise UploadStalled(f"{pf.watch.speed / 1024:.0f} KB/s durante {self.stall_sec} s") from e
+            raise
         finally:
             pf.close()
         r.raise_for_status()
         return _normalize_result(down_url)
+
+    def upload_pipe(self, path: str, name: str, size: int, source, progress_cb=None, cancel=None) -> tuple:
+        # Sube un archivo que TODAVIA se esta escribiendo (descarga y subida a la vez).
+        # `source` (GrowingFile) dice cuantos bytes ya estan en disco; el lector espera lo que falte.
+        def attempt():
+            if cancel is not None and cancel.is_set():
+                raise UploadCancelled()
+            if not self.can_stream():
+                raise TodusError("La subida a la vez necesita reserve_upload_url en la libreria de toDus.",
+                                 retryable=False)
+            file_type = FileType.FILE if FileType is not None else 0
+            up_url, down_url = self._reserve(size, file_type, name)
+            headers = {"Content-Type": "application/octet-stream", "Content-Length": str(size)}
+            sess = getattr(self.client, "session", None) or requests
+            pf = ProgressFile(path, progress_cb, cancel, min_bps=self.min_bps, stall_sec=self.stall_sec,
+                              size=size, wait=lambda need: source.wait(need, cancel))
+            log.info("Subiendo %s (%.1f MB) a la vez que se descarga", name, size / MB)
+            try:
+                r = sess.put(up_url, data=pf, headers=headers, timeout=(30, self.upload_timeout))
+            except UploadStalled:
+                raise
+            except Exception as e:
+                if pf.watch.tripped:
+                    raise UploadStalled(f"{pf.watch.speed / 1024:.0f} KB/s durante {self.stall_sec} s") from e
+                raise
+            finally:
+                pf.close()
+            r.raise_for_status()
+            return _normalize_result(down_url)
+        return self._with_relogin(attempt)
 
     # --- mensaje de chat (opcional) ---------------------------------------------
     def chat_supported(self) -> bool:

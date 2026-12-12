@@ -144,6 +144,42 @@ def check_public_url(url: str, allow_private: bool = False) -> None:
             raise UserError("Por seguridad, no se permiten enlaces a direcciones internas o privadas.")
 
 
+# --- series -------------------------------------------------------------------
+_SER_EP = (
+    re.compile(r"\bS(\d{1,2})\s*E(\d{1,3})", re.I),
+    re.compile(r"\b(\d{1,2})x(\d{1,3})\b", re.I),
+    re.compile(r"\b(?:cap[ií]tulo|cap|episodio|ep)\s*\.?\s*(\d{1,3})", re.I),
+    re.compile(r"\s[-–—]\s*(\d{1,3})(?!\d)"),
+)
+
+
+def series_of(name: str) -> tuple:
+    """(serie, episodio|None) deducidos del nombre del archivo.
+    'Kami no Tou - 01 [X].mp4' -> ('Kami no Tou', 1); 'S02E05' -> ('… T02', 5).
+    Si no hay numero reconocible, la serie es el nombre completo y el episodio None."""
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    best = None
+    for pat in _SER_EP:
+        m = pat.search(stem)
+        if not m:
+            continue
+        if m.lastindex and m.lastindex >= 2:
+            season, ep = int(m.group(1)), int(m.group(2))
+        else:
+            season, ep = None, int(m.group(1))
+        if best is None or m.start() < best[0]:
+            best = (m.start(), ep, season)
+    if best is None:
+        return (re.sub(r"\s+", " ", stem).strip() or "sin nombre"), None
+    serie = re.sub(r"[\s\-–—_.:]+$", "", stem[:best[0]])
+    serie = re.sub(r"\s+", " ", serie).strip()
+    if not serie:
+        serie = re.sub(r"\s+", " ", stem).strip() or "sin nombre"
+    if best[2]:
+        serie = f"{serie} T{best[2]:02d}"
+    return serie, best[1]
+
+
 def safe_filename(name: str) -> str:
     name = os.path.basename((name or "").replace("\\", "/"))
     name = re.sub(r"[^\w.\- ()\[\]]", "_", name).strip(" .")
@@ -331,8 +367,22 @@ def head_direct(url: str, allow_private: bool = False) -> dict:
         r.close()
 
 
+def _reopen_range(url: str, sess, allow_private: bool, offset: int):
+    """Pide solo lo que falta (Range). Devuelve (respuesta, url_final, ¿reanudo de verdad?)."""
+    r, final = _open(url, sess, allow_private, {"Range": f"bytes={offset}-"})
+    if r.status_code == 206:
+        return r, final, True
+    if r.status_code >= 400:
+        code = r.status_code
+        r.close()
+        raise UserError(f"El servidor respondió HTTP {code} al intentar reanudar la descarga.")
+    return r, final, False
+
+
 def download_direct(url, dest_dir, progress: Progress, cancel, max_bytes=0, min_free_mb=200,
-                    allow_private=False) -> Downloaded:
+                    allow_private=False, max_retries=0, pipe=None, on_start=None) -> Downloaded:
+    # max_retries: si la conexion se corta a mitad, se pide el resto con Range (si el servidor lo admite).
+    # pipe/on_start: avisan de lo que ya esta en disco para poder ir subiendolo a la vez.
     sess = requests.Session()
     r, final = _open_smart(url, sess, allow_private)
     try:
@@ -348,26 +398,53 @@ def download_direct(url, dest_dir, progress: Progress, cancel, max_bytes=0, min_
         part = path.with_name(path.name + ".part")
         progress.set_phase("downloading", name=path.name)
         progress.update(0, total)
+        if on_start is not None:
+            on_start(name, total, str(part))
         done = 0
         last_check = 0
+        attempt = 0
         try:
-            with open(part, "wb") as f:
-                for chunk in r.iter_content(CHUNK):
+            while True:
+                try:
+                    with open(part, "ab" if done else "wb") as f:
+                        for chunk in r.iter_content(CHUNK):
+                            if cancel.is_set():
+                                raise JobCancelled()
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            done += len(chunk)
+                            progress.update(done, total)
+                            if pipe is not None:
+                                f.flush()
+                                pipe.mark(0, done)
+                            cpu_guard.throttle()
+                            if max_bytes and done > max_bytes:
+                                raise UserError(f"La descarga superó el límite de {max_bytes / MB:.0f} MB.")
+                            if done - last_check >= 16 * MB:  # tamaño desconocido: vigilar el disco
+                                last_check = done
+                                free = shutil.disk_usage(dest_dir).free
+                                if free < min_free_mb * MB:
+                                    raise UserError("Se agotó el espacio en disco del servidor.")
+                    break
+                except requests.exceptions.RequestException:
                     if cancel.is_set():
                         raise JobCancelled()
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    done += len(chunk)
+                    attempt += 1
+                    if attempt > max_retries or not total or done == 0 or done >= total:
+                        raise
+                    log.warning("Descarga directa cortada en %d de %d bytes; reanudando (intento %d de %d)",
+                                done, total, attempt, max_retries)
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+                    r, final, resumed = _reopen_range(final, sess, allow_private, done)
+                    if not resumed:
+                        if pipe is not None:      # ya se estaba subiendo: no se puede reescribir el archivo
+                            raise UserError("El servidor no admite reanudar la descarga (devolvió el archivo entero).")
+                        done, last_check = 0, 0
                     progress.update(done, total)
-                    cpu_guard.throttle()
-                    if max_bytes and done > max_bytes:
-                        raise UserError(f"La descarga superó el límite de {max_bytes / MB:.0f} MB.")
-                    if done - last_check >= 16 * MB:  # tamaño desconocido: vigilar el disco
-                        last_check = done
-                        free = shutil.disk_usage(dest_dir).free
-                        if free < min_free_mb * MB:
-                            raise UserError("Se agotó el espacio en disco del servidor.")
             if total and done != total:
                 raise UserError("La descarga quedó incompleta (el servidor cortó la conexión).")
             os.replace(part, path)

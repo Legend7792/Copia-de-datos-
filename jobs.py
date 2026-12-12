@@ -24,6 +24,7 @@ class JobManager:
         self._pending: list = []
         self._jobs: dict = {}
         self._wake = asyncio.Event()
+        self._paused: set = set()   # usuarios con la cola en pausa
         self._worker = None
 
     # --- ciclo de vida ------------------------------------------------------------
@@ -69,7 +70,7 @@ class JobManager:
         if len(mine) >= self.max_per_user:
             raise QueueFull(
                 f"Ya tienes {len(mine)} trabajos activos (máximo {self.max_per_user}). "
-                f"Espera a que terminen o cancela alguno con /queue."
+                f"Espera a que terminen o cancela alguno con /cola."
             )
         self._pending.append(job)
         self._jobs[job.id] = job
@@ -98,16 +99,66 @@ class JobManager:
         return "ok"
 
     # --- trabajo interno ----------------------------------------------------------
+    def _next_job(self):
+        """Primer trabajo en espera cuyo usuario no esté en pausa."""
+        if getattr(self, "_global", False):
+            return None
+        ready = [j for j in self._pending if j.user_id not in self._paused]
+        if not ready:
+            return None
+        for j in ready:                      # alterna entre usuarios: un capitulo de cada uno
+            if j.user_id != getattr(self, "_last_user", None):
+                return j
+        return ready[0]
+
+    def pause(self, user_id: int) -> None:
+        """Pausa la cola de un usuario: el trabajo en curso termina y no arranca ninguno más hasta reanudar."""
+        self._paused.add(user_id)
+
+    def resume(self, user_id: int) -> None:
+        self._paused.discard(user_id)
+        self._wake.set()
+
+    def is_paused(self, user_id: int) -> bool:
+        return user_id in self._paused
+
+    def pause_all(self) -> None:
+        # Pausa global (recursos del servidor o ruta de toDus): no arranca ningun trabajo.
+        self._global = True
+
+    def resume_all(self) -> None:
+        self._global = False
+        self._wake.set()
+
+    def is_global_paused(self) -> bool:
+        return bool(getattr(self, "_global", False))
+
+    def prioritize(self, job_id: str, user_id: int, is_admin: bool = False) -> str:
+        """Sube un trabajo en espera al principio de la cola de su dueño (sin adelantar a otros usuarios)."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            return "notfound"
+        if job.user_id != user_id and not is_admin:
+            return "forbidden"
+        if job not in self._pending:
+            return "notqueued"
+        self._pending.remove(job)
+        first = next((i for i, j in enumerate(self._pending) if j.user_id == job.user_id), 0)
+        self._pending.insert(first, job)
+        return "ok"
+
     async def _loop(self) -> None:
         while True:
-            if not self._pending:
+            job = self._next_job()
+            if job is None:
                 self._wake.clear()
                 await self._wake.wait()
                 continue
-            job = self._pending.pop(0)
+            self._pending.remove(job)
             if job.cancel_event.is_set():
                 continue
             self.current = job
+            self._last_user = job.user_id
             try:
                 await self._run(job)
             finally:
