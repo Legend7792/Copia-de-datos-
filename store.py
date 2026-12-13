@@ -143,6 +143,11 @@ class Store:
         with self._lock:
             return [dict(h) for h in self.data["history"] if h.get("batch") == bid]
 
+    def history_all(self) -> list:
+        # Todo el historial (para tareas de administracion como limpiar toDus).
+        with self._lock:
+            return [dict(h) for h in self.data["history"]]
+
     # --- usuarios ---------------------------------------------------------------
     def extra_users(self) -> list:
         with self._lock:

@@ -141,7 +141,16 @@ def get() -> CpuGuard:
                     window = float(os.environ.get("CPU_WINDOW_SEC", "180"))
                 except ValueError:
                     window = 180.0
-                _guard = CpuGuard(target, window=max(window, 30.0))
+                try:
+                    min_span = float(os.environ.get("CPU_MIN_SPAN_SEC", "3"))
+                except ValueError:
+                    min_span = 3.0
+                try:
+                    max_sleep = float(os.environ.get("CPU_MAX_SLEEP", "1"))
+                except ValueError:
+                    max_sleep = 1.0
+                _guard = CpuGuard(target, window=max(window, 15.0),
+                                  min_span=max(min_span, 1.0), max_sleep=max(max_sleep, 0.1))
                 _guard.start()
                 origen = f"CPU_MAX_PERCENT={raw!r}" if raw not in (None, "") else "CPU_MAX_PERCENT sin definir, valor por defecto"
                 env_file = Path(__file__).resolve().parent / ".env"

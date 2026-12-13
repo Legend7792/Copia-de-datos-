@@ -390,6 +390,7 @@ async def tg_bench(client, msg, total: int, workers: int, part: int = _TG_PART) 
     async def on_chunk(offset: int, chunk) -> None:
         nonlocal got
         got += len(chunk)
+        await cpu_guard.athrottle()   # sin esto /tgspeed descarga sin freno y puede tumbar el hosting
 
     t0 = time.monotonic()
     await tg_parallel_read(client, msg, total, workers, part, on_chunk)
@@ -419,7 +420,7 @@ async def cmd_tgspeed(chat_id, uid, args):
         await send(chat_id, "Envíame primero un archivo o video de al menos 4 MB (puedes cancelar su subida después) "
                             "y vuelve a escribir /tgspeed.")
         return
-    total = min(size, 16 * MB)
+    total = min(size, 32 * MB)
     await send(chat_id, f"⏱ Midiendo la descarga de Telegram ({ui.fmt_size(total)} por prueba)…")
     part = _TG_PART
     lines = ["📡 <b>Telegram → servidor</b>", f"Archivo: {ui.fmt_size(size)} · DC {getattr(doc, 'dc_id', '?')}"]
@@ -439,7 +440,7 @@ async def cmd_tgspeed(chat_id, uid, args):
         lines.append(f"⏳ Latencia por petición: <b>{lat:.0f} ms</b> → con 1 petición de {part // 1024} KB, "
                      f"tope teórico ≈ {part / MB / (lat / 1000):.1f} MiB/s")
     speeds: dict = {}
-    for k in (1, 4, 8, 16):
+    for k in (1, 4, 8, 16, 24, 32):
         c0 = cpu_guard.cpu_seconds()
         try:
             got, dt = await tg_bench(app.client, msg, total, k, part)
@@ -452,6 +453,70 @@ async def cmd_tgspeed(chat_id, uid, args):
             lines.append(f"{k} a la vez: ❌ {ui.esc(clean_err(e)[:90])}")
     lines += ["", tg_verdict(speeds)]
     await send(chat_id, "\n".join(lines))
+
+
+def _todus_orphans() -> list:
+    # Mensajes que el bot envio al chat de toDus y todavia no constan como borrados.
+    # Cubre los que quedaron tras un corte, un cambio, o un reintento que se rindio.
+    out, seen = [], set()
+    for h in app.store.history_all():
+        mid, phone = h.get("chat_msg"), h.get("chat_phone")
+        if mid and phone and not h.get("deleted") and mid not in seen:
+            seen.add(mid)
+            out.append(h)
+    for r in app.store.pending():
+        mid = r.get("msg_id")
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append({"name": "(registro pendiente)", "chat_msg": mid, "chat_phone": r.get("phone")})
+    return out
+
+
+async def _todus_purge(chat_id, targets: list) -> None:
+    wait = await send(chat_id, f"🗑 Borrando <b>{len(targets)}</b> mensajes de toDus…")
+    ok = fail = 0
+    for h in targets:
+        mid, phone = h.get("chat_msg"), h.get("chat_phone")
+        task = app.chat_tasks.pop(mid, None)
+        if task is not None:
+            task.cancel()          # el borrado programado ya no hace falta
+        try:
+            await asyncio.to_thread(app.todus.delete_chat, phone, mid)
+            ok += 1
+            app.store.remove_pending(mid)
+            app.store.mark_chat_deleted(mid)
+        except Exception as e:
+            fail += 1
+            log.warning("No se pudo borrar el mensaje %s: %s", mid, clean_err(e))
+    txt = f"🗑 <b>Limpieza terminada</b>\n✅ Borrados: <b>{ok}</b>"
+    if fail:
+        txt += (f"\n❌ No se pudieron borrar: <b>{fail}</b>\n"
+                f"<i>Siguen en el chat. Vuelve a intentarlo más tarde.</i>")
+    await safe_edit(wait, txt, ui.kb_after())
+
+
+async def cmd_limpiar_todus(chat_id, uid, args):
+    # Borra del chat de toDus los mensajes que el bot registro y no llego a borrar.
+    if not app.todus.chat_supported():
+        await send(chat_id, "⚠️ Esta versión de la librería de toDus no permite borrar mensajes de chat. "
+                            "No puedo limpiar nada desde el bot.")
+        return
+    targets = _todus_orphans()
+    if not targets:
+        await send(chat_id, "✅ <b>Nada que limpiar.</b> Todo lo que el bot registró ya consta como borrado.")
+        return
+    if (args or "").strip().lower() in ("all", "todo", "ya", "si", "sí"):
+        await _todus_purge(chat_id, targets)
+        return
+    lines = [f"🗑 <b>Mensajes de toDus sin borrar: {len(targets)}</b>", "",
+             "Enviados al chat y no borrados (por un corte, un cambio, o porque el reintento se rindió).", ""]
+    for h in targets[:8]:
+        lines.append(f"• {ui.file_emoji(h.get('name', ''))} <code>{ui.esc(str(h.get('name', ''))[:45])}</code>")
+    if len(targets) > 8:
+        lines.append(f"… y {len(targets) - 8} más")
+    lines += ["", "<i>Se borran del chat de toDus. Lo que ya bajaste a tu móvil no se toca.</i>"]
+    await send(chat_id, "\n".join(lines),
+               [[ui._b(f"🗑 Borrar los {len(targets)}", "ltd:go")], [ui._b("🏠 Menú", "menu:start")]])
 
 
 async def cmd_todustest(chat_id, uid, args):
@@ -1320,6 +1385,14 @@ def _sh_quote(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+def _disk_name(url: str) -> str:
+    # Nombre con el que 1DM guarda el archivo: el ultimo trozo de la ruta del enlace.
+    # toDus devuelve URLs tipo .../92c/<hash> y 1DM usa ese <hash> como nombre;
+    # el nombre con el que se subio (sticker_001_....webp) no aparece por ningun lado.
+    u = str(url or "").split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return u.rsplit("/", 1)[-1]
+
+
 def rename_script(pairs: list, script_name: str) -> str:
     """Script de shell que devuelve a cada archivo descargado su nombre original. pairs: [(subido, original)]."""
     lines = [
@@ -1328,9 +1401,11 @@ def rename_script(pairs: list, script_name: str) -> str:
         "# Guárdalo en la carpeta donde 1DM los descargó y ejecútalo allí (en Termux):",
         f"#   sh {script_name}",
         "ren() {",
-        '  if [ ! -e "$1" ]; then echo "✘ No encontré: $1"; return; fi',
         '  if [ -e "$2" ]; then echo "• Ya existe, no lo toco: $2"; return; fi',
-        '  mv -- "$1" "$2" && echo "✔ $2"',
+        '  for cand in "$1" "$1".*; do',
+        '    if [ -f "$cand" ]; then mv -- "$cand" "$2" && echo "✔ $2"; return; fi',
+        '  done',
+        '  echo "✘ No encontré: $1"',
         "}",
         "",
     ]
@@ -1389,7 +1464,7 @@ async def _batch_finish(b: Batch) -> None:
             f"📄 <b>Enlaces del lote</b> · {len(rows)}{extra}\n"
             f"Impórtalo en 1DM con su opción de importar desde un archivo de texto.",
             "el .txt de enlaces")
-    pairs = [(r[2], r[3]) for r in rows if r[4] and r[2]]
+    pairs = [(_disk_name(r[1]), r[3]) for r in rows if r[1]]
     if len(pairs) >= 2:
         script = f"renombrar_{stamp}.sh"
         await _send_text_file(
@@ -2095,8 +2170,8 @@ async def _export_entries(chat_id, uid, entries, label: str, script: bool = True
                           "el .txt de enlaces")
     if not script:
         return
-    pairs = [(str(h.get("upload_name") or ""), str(h.get("name") or ""))
-             for h in entries if h.get("disguised") and h.get("upload_name")]
+    pairs = [(_disk_name(h.get("url")), str(h.get("name") or ""))
+             for h in entries if h.get("url")]
     if pairs:
         name = f"renombrar_{safe}_{stamp}.sh"
         await _send_text_file(chat_id, name, rename_script(pairs, name),
@@ -2284,10 +2359,10 @@ COMMANDS = {
     "cleanup": cmd_cleanup, "speedtest": cmd_speedtest, "cpu": cmd_cpu,
     "pending": cmd_pending, "retry": cmd_retry, "discard": cmd_discard,
     "pause": cmd_pause, "resume": cmd_resume,
-    "tgspeed": cmd_tgspeed, "todustest": cmd_todustest, "backup": cmd_backup, "links": cmd_enlaces,
+    "tgspeed": cmd_tgspeed, "todustest": cmd_todustest, "limpiar_todus": cmd_limpiar_todus, "backup": cmd_backup, "links": cmd_enlaces,
     "sitios": cmd_sitios, "solicitar_sitio": cmd_solicitar_sitio, "sugerencia": cmd_sugerencia,
 }
-ADMIN_COMMANDS = {"allow", "deny", "users", "cleanup", "speedtest", "cpu", "tgspeed", "todustest", "backup"}
+ADMIN_COMMANDS = {"allow", "deny", "users", "cleanup", "speedtest", "cpu", "tgspeed", "todustest", "backup", "limpiar_todus"}
 async def cmd_hint(chat_id, uid, args):
     await send(chat_id, ui.hint_text())
 
@@ -2582,6 +2657,12 @@ async def on_callback(event):
                     await _export_entries(event.chat_id, uid, es, name)
                 else:
                     await event.answer("Esa opción ya no existe.", alert=True)
+        elif kind == "ltd":
+            if not is_admin(uid):
+                await event.answer("⛔ Solo administradores.", alert=True)
+            else:
+                await event.answer("Borrando…")
+                await _todus_purge(event.chat_id, _todus_orphans())
         elif kind == "rt" and len(parts) > 1:
             err = await start_retry(event.chat_id, uid, parts[1])
             await event.answer(err or "Reintentando la subida…", alert=bool(err))
@@ -2634,6 +2715,7 @@ ADMIN_COMMAND_LIST = [
     ("tgspeed", "📡 Medir la descarga de Telegram (admin)"),
     ("todustest", "📤 Medir la subida a toDus (admin)"),
     ("backup", "🗄 Copia de seguridad del bot (admin)"),
+    ("limpiar_todus", "🧹 Borrar mensajes pendientes de toDus (admin)"),
 ]
 
 
@@ -2746,7 +2828,11 @@ async def amain() -> None:
             log.error("Configuración: %s", e)
         raise SystemExit(1)
     tune_telegram_part_size()
-    cpu_guard.get()
+    _g = cpu_guard.get()
+    if getattr(config, "OVERLAP", False) and _g.enabled and _g.target * 100 <= 15:
+        log.warning("Solape activo con objetivo de CPU %.0f%%: descarga y subida suman CPU. "
+                    "Si el hosting mata el proceso, pon OVERLAP=false o CPU_WINDOW_SEC=30.",
+                    _g.target * 100)
     client = TelegramClient(str(config.SESSION_PATH), config.API_ID, config.API_HASH, connection_retries=5,
                             flood_sleep_threshold=max(0, config.FLOOD_WAIT_MAX))
     init_services(client)
@@ -2809,3 +2895,7 @@ if __name__ == "__main__":
 # __mejoras_bot_2026_12__ (parche aplicado)
 
 # __series_bot_2026_12__ (parche 2 aplicado)
+
+# __tg64_todus_clean__ (parche 3 aplicado)
+
+# __rename1dm_fix__ (parche 4 aplicado)

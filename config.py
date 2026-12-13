@@ -79,7 +79,7 @@ UPLOAD_MODE = os.environ.get("UPLOAD_MODE", "auto").strip().lower()  # auto|stre
 STREAM_THRESHOLD_MB = _int("STREAM_THRESHOLD_MB", 64)
 MEMORY_UPLOAD_MAX_MB = _int("MEMORY_UPLOAD_MAX_MB", 150)
 UPLOAD_TIMEOUT = _int("UPLOAD_TIMEOUT", 900)
-TG_PARALLEL = max(1, min(24, _int("TG_PARALLEL", 1)))  # peticiones a la vez al descargar de Telegram (1 = como siempre)
+TG_PARALLEL = max(1, min(64, _int("TG_PARALLEL", 1)))  # peticiones a la vez al descargar de Telegram (1 = como siempre)
 UPLOAD_RETRIES = _int("UPLOAD_RETRIES", 2)          # reintentos automáticos si falla la subida
 UPLOAD_RETRY_WAIT = _float("UPLOAD_RETRY_WAIT", 5.0)  # segundos de espera (se multiplica en cada reintento)
 # Vigilante de subida: si toDus baja de esta velocidad durante UPLOAD_STALL_SEC segundos, se corta

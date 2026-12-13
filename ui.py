@@ -416,7 +416,9 @@ def done_text(job) -> str:
         lines.append(f"🎭 <b>Subido como:</b> <code>{esc(r.get('upload_name', ''))}</code>")
     lines += ["", "🔗 <b>Enlace</b> <i>(toca para copiar)</i>", f"<code>{esc(r.get('url', ''))}</code>"]
     if r.get("disguised"):
-        lines += ["", f"💡 <i>Tras bajarlo con 1DM, renómbralo a</i> <code>{esc(orig)}</code>"]
+        _dn = str(r.get("url", "")).split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        lines += ["", f"💡 <i>1DM lo guarda como</i> <code>{esc(_dn)}</code>",
+                  f"<i>Renómbralo a</i> <code>{esc(orig)}</code>"]
     if r.get("delete_note"):
         lines += ["", esc(r["delete_note"])]
     return "\n".join(lines)
