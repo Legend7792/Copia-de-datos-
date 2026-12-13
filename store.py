@@ -222,10 +222,12 @@ class Store:
         return None
 
     def mark_chat_deleted(self, chat_msg: str) -> None:
+        # El mensaje del chat se borro solo (STICKER_DELETE_HOURS). Eso NO significa que el
+        # usuario quiera olvidar la subida: se marca aparte para que /repetidos siga funcionando.
         with self._lock:
             for h in self.data["history"]:
                 if h.get("chat_msg") == chat_msg:
-                    h["deleted"] = True
+                    h["chat_gone"] = True
             self._save()
 
     def user_history(self, uid: int, limit: int = 6) -> list:

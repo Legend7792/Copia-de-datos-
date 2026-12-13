@@ -202,7 +202,7 @@ def upload_name_for(orig: str, disguise: bool, seq: int = 0):
 
 def _upload_seq(job: "Job") -> int:
     b = job.batch_ref
-    return job.batch_seq if (b is not None and (job.quiet or len(b.jobs) >= 2)) else 0
+    return job.batch_seq if b is not None else 0   # siempre numerado: el 1ro no queda al final
 
 
 def media_kind(msg):
@@ -358,7 +358,15 @@ async def tg_parallel_read(client, msg, total: int, workers: int, part: int, on_
             await on_chunk((i + k * workers) * part, chunk)
             k += 1
 
-    await asyncio.gather(*(worker(i) for i in range(workers)))
+    tasks = [asyncio.ensure_future(worker(i)) for i in range(workers)]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        for t in tasks:            # sin esto los hermanos siguen escribiendo en el archivo ya cerrado
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def tg_download_parallel(client, msg, dest: str, size: int, workers: int, part: int, progress,
@@ -461,7 +469,7 @@ def _todus_orphans() -> list:
     out, seen = [], set()
     for h in app.store.history_all():
         mid, phone = h.get("chat_msg"), h.get("chat_phone")
-        if mid and phone and not h.get("deleted") and mid not in seen:
+        if mid and phone and not h.get("deleted") and not h.get("chat_gone") and mid not in seen:
             seen.add(mid)
             out.append(h)
     for r in app.store.pending():
@@ -2536,7 +2544,7 @@ async def _cb_remote_delete(event, uid, jid: str):
     if rec.get("user") != uid and not is_admin(uid):
         await event.answer("⛔ Esa subida no es tuya.", alert=True)
         return
-    if rec.get("deleted"):
+    if rec.get("deleted") or rec.get("chat_gone"):
         await event.answer("Ya lo pedí borrar antes.")
         return
     msg_id, phone = rec.get("chat_msg"), rec.get("chat_phone")
@@ -2899,3 +2907,5 @@ if __name__ == "__main__":
 # __tg64_todus_clean__ (parche 3 aplicado)
 
 # __rename1dm_fix__ (parche 4 aplicado)
+
+# __orden_dedup_workers__ (parche 5 aplicado)
