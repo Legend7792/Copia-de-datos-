@@ -420,7 +420,7 @@ def tg_verdict(speeds: dict) -> str:
 
 
 async def cmd_tgspeed(chat_id, uid, args):
-    """Mide la descarga desde Telegram con el último archivo que enviaste: latencia y velocidad con 1, 4 y 8 peticiones."""
+    """Mide la descarga desde Telegram con el último archivo que enviaste: latencia y velocidad con 1 a 32 peticiones."""
     msg = app.last_tg_msg.get(uid)
     doc = getattr(msg, "document", None)
     size = getattr(getattr(msg, "file", None), "size", 0) or 0
@@ -653,6 +653,8 @@ async def _fetch_link(job: Job, workdir):
 def _schedule_remote_delete(job: Job, file_id: str) -> None:
     if not config.STICKER_AUTO_DELETE or not app.todus.remote_delete_supported():
         return
+    if str(file_id).startswith(config.STICKERS_BASE + "/"):
+        return   # el bucket publico lo borra el vigilante persistente, con su propio TTL
     hours = config.STICKER_DELETE_HOURS
 
     async def _job():
@@ -938,6 +940,9 @@ def _record_success(job: Job, orig, upload_name, disguised, size, file_id, url, 
                            "keys": list(job.dup_keys), "disguised": bool(disguised),
                            "batch": job.batch_id, "seq": job.batch_seq,
                            "series": fetch.series_of(orig)[0], "ep": fetch.series_of(orig)[1]})
+    if str(url).startswith(config.STICKERS_BASE + "/") and config.STICKERS_DELETE_HOURS > 0:
+        app.store.add_purge({"url": str(url),
+                             "at": time.time() + config.STICKERS_DELETE_HOURS * 3600})
     _bump(job, jobs_ok=1, bytes_up=size)
     try:
         _schedule_remote_delete(job, file_id)
@@ -2087,7 +2092,7 @@ async def auto_retry_once() -> int:
             for rec in app.store.retained():
                 rid = rec.get("id")
                 uid = int(rec.get("user") or 0)
-                if not rid or rid in _active_retain_ids() or app.jobs.is_paused(uid):
+                if not rid or rid in _active_retain_ids() or app.jobs.is_paused(uid) or app.jobs.is_global_paused():
                     continue
                 if int(rec.get("tries") or 0) >= config.AUTO_RETRY_MAX:
                     continue
@@ -2114,6 +2119,123 @@ async def auto_retry_loop() -> None:
     while True:
         await asyncio.sleep(max(60.0, config.AUTO_RETRY_MIN * 60))
         await auto_retry_once()
+
+
+def _stickers_live() -> list:
+    # URLs del bucket publico que el bot conoce y no constan como borradas.
+    base = config.STICKERS_BASE + "/"
+    out, seen = [], set()
+    for h in app.store.history_all():
+        u = str(h.get("url") or "")
+        if u.startswith(base) and not h.get("deleted") and u not in seen:
+            seen.add(u)
+            out.append((u, str(h.get("name") or "")))
+    for r in app.store.purge():
+        u = str(r.get("url") or "")
+        if u.startswith(base) and u not in seen:
+            seen.add(u)
+            out.append((u, "(pendiente de borrado)"))
+    return out
+
+
+def _destino_view():
+    dest = getattr(app.todus, "dest", "s3")
+    ttl = config.STICKERS_DELETE_HOURS
+    live = _stickers_live()
+    pref = config.STICKERS_PREFIX
+    warn = ""
+    if pref.split("/")[0] != "stickers":
+        warn = ("\n⚠️ <b>Prefijo peligroso:</b> <code>" + ui.esc(pref) + "</code> se borra solo en segundos. "
+                "Usa <code>stickers/public</code>.")
+    txt = "\n".join([
+        "🎯 <b>Destino de subida</b>", "",
+        "Ahora: <b>" + ("🎭 Stickers (bucket público)" if dest == "stickers" else "📦 S3 (oficial, con sesión)") + "</b>",
+        "Prefijo: <code>" + ui.esc(pref) + "</code>" + warn,
+        "Borrado automático: <b>" + ("nunca" if ttl <= 0 else "%g h" % ttl) + "</b>",
+        "Objetos del bucket en el historial: <b>%d</b>" % len(live), "",
+        "<i>El bucket público no pide cuenta, pero cualquiera con el enlace puede leer o borrar el archivo. "
+        "No es una API oficial: puede dejar de funcionar sin aviso.</i>",
+    ])
+    def mk(c):
+        return "✅ " if c else ""
+    rows = [[ui._b(mk(dest == "s3") + "📦 S3", "dst:s3"),
+             ui._b(mk(dest == "stickers") + "🎭 Stickers", "dst:stickers")]]
+    ttls = [(0, "∞"), (1, "1 h"), (6, "6 h"), (24, "24 h"), (72, "72 h")]
+    btn = [ui._b(mk(abs(ttl - h) < 1e-9) + lab, "dst:ttl:%g" % h) for h, lab in ttls]
+    rows += [btn[:3], btn[3:]]
+    if live:
+        rows.append([ui._b("🗑 Borrar todo (%d)" % len(live), "dst:all")])
+    rows.append([ui._b("🏠 Menú", "menu:start")])
+    return txt, rows
+
+
+async def _stickers_delete_all(chat_id) -> None:
+    live = _stickers_live()
+    if not live:
+        await send(chat_id, "No hay objetos del bucket público que borrar.")
+        return
+    wait = await send(chat_id, "🗑 Borrando <b>%d</b> objetos del bucket público…" % len(live))
+    st = getattr(app.todus, "st", None)
+    ok = fail = 0
+    hist = app.store.history_all()
+    for u, _name in live:
+        done = await asyncio.to_thread(st.delete, u) if st is not None else False
+        if done:
+            ok += 1
+            app.store.remove_purge(u)
+            for h in hist:
+                if str(h.get("url") or "") == u:
+                    app.store.update_history(h.get("id"), deleted=True)
+        else:
+            fail += 1
+    txt = "🗑 <b>Listo.</b> Borrados: <b>%d</b>" % ok
+    if fail:
+        txt += " · ❌ No se pudieron borrar: <b>%d</b>" % fail
+    await safe_edit(wait, txt, ui.kb_after())
+
+
+async def stickers_purge_once() -> int:
+    n, now = 0, time.time()
+    st = getattr(app.todus, "st", None)
+    if st is None:
+        return 0
+    for r in app.store.purge():
+        if float(r.get("at") or 0) > now:
+            continue
+        u = str(r.get("url") or "")
+        if await asyncio.to_thread(st.delete, u):
+            app.store.remove_purge(u)
+            for h in app.store.history_all():
+                if str(h.get("url") or "") == u:
+                    app.store.update_history(h.get("id"), deleted=True)
+            n += 1
+        else:
+            app.store.update_purge(u, at=now + 600)   # si falla, se reintenta en 10 min
+    return n
+
+
+async def stickers_purge_loop() -> None:
+    while True:
+        await asyncio.sleep(max(30, config.STICKERS_PURGE_EVERY))
+        try:
+            n = await stickers_purge_once()
+            if n:
+                log.info("Borrados %d objetos del bucket publico", n)
+        except Exception:
+            log.exception("Error en el vigilante de borrado del bucket publico")
+
+
+async def cmd_destino(chat_id, uid, args):
+    # Destino de subida (S3 o bucket publico) y borrado automatico, con botones.
+    arg = (args or "").strip().lower()
+    if arg in ("s3", "stickers"):
+        app.todus.set_dest(arg)
+        app.store.set_meta("upload_dest", arg)
+    elif arg in ("borrar", "delete", "all", "todo"):
+        await _stickers_delete_all(chat_id)
+        return
+    txt, rows = _destino_view()
+    await send(chat_id, txt, rows)
 
 
 async def cmd_backup(chat_id, uid, args):
@@ -2145,9 +2267,10 @@ def _export_groups(uid: int):
     recs.reverse()                                   # del mas antiguo al mas reciente
     series, solo = {}, []
     for h in recs:
-        serie, ep = h.get("series"), h.get("ep")
-        if serie is None or ep is None:
-            serie, ep = fetch.series_of(str(h.get("name") or ""))
+        # se recalcula siempre: asi el historial antiguo se agrupa con el detector actual
+        serie, ep = fetch.series_of(str(h.get("name") or ""))
+        h = dict(h)
+        h["series"], h["ep"] = serie, ep
         if ep is None:
             solo.append(h)
         else:
@@ -2367,10 +2490,10 @@ COMMANDS = {
     "cleanup": cmd_cleanup, "speedtest": cmd_speedtest, "cpu": cmd_cpu,
     "pending": cmd_pending, "retry": cmd_retry, "discard": cmd_discard,
     "pause": cmd_pause, "resume": cmd_resume,
-    "tgspeed": cmd_tgspeed, "todustest": cmd_todustest, "limpiar_todus": cmd_limpiar_todus, "backup": cmd_backup, "links": cmd_enlaces,
+    "tgspeed": cmd_tgspeed, "todustest": cmd_todustest, "limpiar_todus": cmd_limpiar_todus, "destino": cmd_destino, "backup": cmd_backup, "links": cmd_enlaces,
     "sitios": cmd_sitios, "solicitar_sitio": cmd_solicitar_sitio, "sugerencia": cmd_sugerencia,
 }
-ADMIN_COMMANDS = {"allow", "deny", "users", "cleanup", "speedtest", "cpu", "tgspeed", "todustest", "backup", "limpiar_todus"}
+ADMIN_COMMANDS = {"allow", "deny", "users", "cleanup", "speedtest", "cpu", "tgspeed", "todustest", "backup", "limpiar_todus", "destino"}
 async def cmd_hint(chat_id, uid, args):
     await send(chat_id, ui.hint_text())
 
@@ -2665,6 +2788,42 @@ async def on_callback(event):
                     await _export_entries(event.chat_id, uid, es, name)
                 else:
                     await event.answer("Esa opción ya no existe.", alert=True)
+        elif kind == "dst" and len(parts) > 1:
+            if not is_admin(uid):
+                await event.answer("⛔ Solo administradores.", alert=True)
+            else:
+                what = parts[1]
+                if what in ("s3", "stickers"):
+                    app.todus.set_dest(what)
+                    app.store.set_meta("upload_dest", what)
+                    await event.answer("Destino: " + what)
+                elif what == "ttl" and len(parts) > 2:
+                    try:
+                        h = float(parts[2])
+                    except ValueError:
+                        h = config.STICKERS_DELETE_HOURS
+                    config.STICKERS_DELETE_HOURS = h
+                    app.store.set_meta("stickers_ttl", h)
+                    await event.answer("Borrado: " + ("nunca" if h <= 0 else "%g h" % h))
+                elif what == "all":
+                    await event.answer("Confirma abajo", alert=True)
+                    await send(event.chat_id,
+                               "⚠️ Esto borra del bucket público <b>todos</b> los objetos que el bot conoce. "
+                               "Los enlaces dejarán de funcionar.",
+                               [[ui._b("🗑 Sí, borrar todo", "dst:all2")], [ui._b("Cancelar", "menu:start")]])
+                    return
+                elif what == "all2":
+                    await event.answer("Borrando…")
+                    await _stickers_delete_all(event.chat_id)
+                    return
+                else:
+                    await event.answer("Opción no válida.", alert=True)
+                    return
+                txt, rows = _destino_view()
+                try:
+                    await event.edit(txt, buttons=rows, parse_mode="html")
+                except Exception:
+                    await send(event.chat_id, txt, rows)
         elif kind == "ltd":
             if not is_admin(uid):
                 await event.answer("⛔ Solo administradores.", alert=True)
@@ -2708,6 +2867,17 @@ def init_services(client) -> None:
         config.MEMORY_UPLOAD_MAX_MB, config.UPLOAD_TIMEOUT,
         min_kbps=getattr(config, "UPLOAD_MIN_KBPS", 0), stall_sec=getattr(config, "UPLOAD_STALL_SEC", 45),
     )
+    from stickers_io import Router, Stickers
+    app.todus = Router(app.todus,
+                       Stickers(config.STICKERS_BASE, config.STICKERS_PREFIX, config.STICKERS_VERIFY,
+                                config.UPLOAD_TIMEOUT, config.UPLOAD_MIN_KBPS * 1024, config.UPLOAD_STALL_SEC),
+                       dest=app.store.meta("upload_dest", config.UPLOAD_DEST))
+    _ttl = app.store.meta("stickers_ttl", None)
+    if _ttl is not None:
+        try:
+            config.STICKERS_DELETE_HOURS = float(_ttl)
+        except (TypeError, ValueError):
+            pass
     app.jobs = JobManager(run_pipeline, ui.render_job, notify, max_queue=config.MAX_QUEUE,
                           max_per_user=config.MAX_PENDING_PER_USER, interval=config.PROGRESS_INTERVAL,
                           announce=announce)
@@ -2724,6 +2894,7 @@ ADMIN_COMMAND_LIST = [
     ("todustest", "📤 Medir la subida a toDus (admin)"),
     ("backup", "🗄 Copia de seguridad del bot (admin)"),
     ("limpiar_todus", "🧹 Borrar mensajes pendientes de toDus (admin)"),
+    ("destino", "🎯 Destino de subida y borrado automático (admin)"),
 ]
 
 
@@ -2859,7 +3030,8 @@ async def amain() -> None:
     restore_pending_deletes()
     await restore_queue()
     await resume_batches()
-    for _coro in (queue_watcher(), auto_retry_loop(), resource_watch(), todus_probe()):
+    for _coro in (queue_watcher(), auto_retry_loop(), resource_watch(), todus_probe(),
+                  stickers_purge_loop()):
         _t = asyncio.ensure_future(_coro)
         app.delete_tasks.add(_t)
         _t.add_done_callback(app.delete_tasks.discard)
@@ -2909,3 +3081,7 @@ if __name__ == "__main__":
 # __rename1dm_fix__ (parche 4 aplicado)
 
 # __orden_dedup_workers__ (parche 5 aplicado)
+
+# __series_guionbajo__ (parche 6 aplicado)
+
+# __destino_stickers__ (parche 7 aplicado)

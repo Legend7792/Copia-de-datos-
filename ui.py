@@ -224,7 +224,8 @@ def help_text(is_admin: bool) -> str:
             "\n<b>Administración</b>\n"
             "/allow <code>id</code> — dar acceso · /deny <code>id</code> — quitar acceso · /users — usuarios\n"
             "/cleanup — limpiar temporales · /speedtest — red · /cpu — CPU · /tgspeed — descarga de Telegram · "
-            "/todustest — subida a toDus · /backup — copia de seguridad\n"
+            "/todustest — subida a toDus · /backup — copia de seguridad · "
+            "/limpiar_todus — borrar mensajes de toDus que quedaron sin borrar\n"
         )
     t += (
         "\n💡 <i>También funcionan los nombres en inglés (/queue, /cancel, /settings…). Con el disfraz activo, el "

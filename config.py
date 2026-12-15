@@ -105,6 +105,15 @@ YTDLP_AUTO_UPDATE = _bool("YTDLP_AUTO_UPDATE", False)  # actualizar yt-dlp al ar
 REGISTER_ADMIN_COMMANDS = _bool("REGISTER_ADMIN_COMMANDS", True)  # registrar publicos + admin en Telegram
 DOWNLOAD_RETRIES = _int("DOWNLOAD_RETRIES", 2)     # reanudar con Range si un enlace directo se corta
 RESULT_THUMB = _bool("RESULT_THUMB", True)         # miniatura del video en la tarjeta de resultado
+
+# Destino de subida: s3 = ruta oficial con sesion; stickers = bucket publico (sin sesion).
+UPLOAD_DEST = os.environ.get("UPLOAD_DEST", "s3").strip().lower()
+STICKERS_BASE = os.environ.get("STICKERS_BASE", "https://stickers.todus.cu").strip().rstrip("/")
+# OJO: solo el prefijo 'stickers/...' persiste. 'td/public', 'public' y 'media' se barren en segundos.
+STICKERS_PREFIX = os.environ.get("STICKERS_PREFIX", "stickers/public").strip().strip("/")
+STICKERS_VERIFY = _bool("STICKERS_VERIFY", True)          # HEAD tras subir: evita dar enlaces muertos
+STICKERS_DELETE_HOURS = _float("STICKERS_DELETE_HOURS", 24.0)   # 0 = no borrar nunca
+STICKERS_PURGE_EVERY = _int("STICKERS_PURGE_EVERY", 120)   # segundos entre pasadas del vigilante
 # Si la subida falla (o el bot se cae subiendo), el archivo ya descargado se conserva este tiempo para
 # reintentar sin descargarlo otra vez. 0 = no conservar. Se borra solo al subir bien, al cancelar o al caducar.
 RETAIN_HOURS = _float("RETAIN_HOURS", 12.0)

@@ -21,7 +21,7 @@ class Store:
         self.path = Path(path)
         self._lock = threading.RLock()
         self.data = {"users": [], "settings": {}, "history": [], "stats": dict(_DEFAULT_STATS), "pending": [],
-                     "retained": [], "user_stats": {}, "queue": [], "meta": {}, "batches": {}}
+                     "retained": [], "user_stats": {}, "queue": [], "meta": {}, "batches": {}, "purge": []}
         self._load()
 
     # --- disco ----------------------------------------------------------------
@@ -147,6 +147,29 @@ class Store:
         # Todo el historial (para tareas de administracion como limpiar toDus).
         with self._lock:
             return [dict(h) for h in self.data["history"]]
+
+    # --- borrado programado del bucket publico (sobrevive a reinicios) ------------
+    def purge(self) -> list:
+        with self._lock:
+            return [dict(x) for x in self.data["purge"]]
+
+    def add_purge(self, rec: dict) -> None:
+        with self._lock:
+            self.data["purge"] = [x for x in self.data["purge"] if x.get("url") != rec.get("url")]
+            self.data["purge"].append(dict(rec))
+            self._save()
+
+    def update_purge(self, url: str, **kw) -> None:
+        with self._lock:
+            for x in self.data["purge"]:
+                if x.get("url") == url:
+                    x.update(kw)
+            self._save()
+
+    def remove_purge(self, url: str) -> None:
+        with self._lock:
+            self.data["purge"] = [x for x in self.data["purge"] if x.get("url") != url]
+            self._save()
 
     # --- usuarios ---------------------------------------------------------------
     def extra_users(self) -> list:

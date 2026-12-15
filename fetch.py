@@ -158,6 +158,7 @@ def series_of(name: str) -> tuple:
     'Kami no Tou - 01 [X].mp4' -> ('Kami no Tou', 1); 'S02E05' -> ('… T02', 5).
     Si no hay numero reconocible, la serie es el nombre completo y el episodio None."""
     stem = os.path.splitext(os.path.basename(name or ""))[0]
+    stem = re.sub(r"\s+", " ", stem.replace("_", " ")).strip()   # los lanzamientos usan '_' de separador
     best = None
     for pat in _SER_EP:
         m = pat.search(stem)
